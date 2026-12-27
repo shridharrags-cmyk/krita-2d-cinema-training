@@ -2,7 +2,7 @@ import os, sys, math, random, argparse
 import numpy as np
 from PyQt6.QtCore import Qt, QPointF, QRectF
 from PyQt6.QtGui import (
-    QApplication, QImage, QPainter, QPainterPath, QColor, QBrush, QPen,
+    QGuiApplication, QImage, QPainter, QPainterPath, QColor, QBrush, QPen,
     QLinearGradient, QRadialGradient
 )
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -565,7 +565,7 @@ def main():
     ap.add_argument("--out-dir", type=str, default="frames_b")
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
-    app = QApplication([])
+    app = QGuiApplication([])
     for f in range(args.shard, TOTAL_FRAMES, args.num_shards):
         out_p = os.path.join(args.out_dir, f"frame_{f:04d}.png")
         render_frame(f, out_p)
