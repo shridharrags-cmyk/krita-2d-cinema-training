@@ -1,0 +1,89 @@
+name: Render 2D Cinema 24fps (8-Shard Parallel Farm)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  render-shards:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PyQt6, NumPy, SciPy
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-pyqt6 python3-numpy python3-scipy libgl1 libegl1 libxkbcommon0
+      - name: Render Track A & Track B Shard ${{ matrix.shard }}
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python3 anim/render_track_a_24fps.py --shard ${{ matrix.shard }} --num-shards 8 --out-dir frames_a
+          python3 anim/render_track_b_24fps.py --shard ${{ matrix.shard }} --num-shards 8 --out-dir frames_b
+      - name: Upload Shard Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cinema-shard-${{ matrix.shard }}
+          path: |
+            frames_a/*.png
+            frames_b/*.png
+
+  stitch-and-release:
+    needs: render-shards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install FFmpeg & Python Pillow/NumPy
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-numpy python3-pil
+      - name: Download All 8 Shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cinema-shard-*
+          merge-multiple: true
+          path: merged_frames
+      - name: Synthesize Stereo Soundtracks
+        run: python3 anim/synth_audio.py
+      - name: Encode 24fps H.264 CRF 18 Cinema MP4s & Build 6-Frame Contact Sheets
+        run: |
+          mkdir -p release_out
+          ffmpeg -y -framerate 24 -i merged_frames/frames_a/frame_%04d.png -i out_audio/track_a.wav \
+            -c:v libx264 -crf 18 -preset slow -pix_fmt yuv420p -movflags +faststart \
+            -c:a aac -b:a 192k -shortest release_out/demon_slayer_water_breathing_24fps.mp4
+
+          ffmpeg -y -framerate 24 -i merged_frames/frames_b/frame_%04d.png -i out_audio/track_b.wav \
+            -c:v libx264 -crf 18 -preset slow -pix_fmt yuv420p -movflags +faststart \
+            -c:a aac -b:a 192k -shortest release_out/disney_2d_lantern_valley_24fps.mp4
+
+          python3 - << 'EOF'
+          from PIL import Image, ImageDraw
+          def make_sheet(folder, frames, out_path):
+              tw, th = 640, 360
+              sheet = Image.new("RGB", (tw * 3, th * 2), (10, 10, 14))
+              draw = ImageDraw.Draw(sheet)
+              for idx, f in enumerate(frames):
+                  im = Image.open(f"{folder}/frame_{f:04d}.png").resize((tw, th), Image.Resampling.LANCZOS)
+                  x = (idx % 3) * tw
+                  y = (idx // 3) * th
+                  sheet.paste(im, (x, y))
+                  draw.rectangle([x + 8, y + 8, x + 135, y + 36], fill=(0, 0, 0))
+                  draw.text((x + 16, y + 14), f"Frame {f:03d} ({f/24.0:.2f}s)", fill=(255, 240, 180))
+              sheet.save(out_path, "PNG")
+          make_sheet("merged_frames/frames_a", [0, 28, 56, 72, 92, 136], "release_out/track_a_contact_sheet.png")
+          make_sheet("merged_frames/frames_b", [0, 28, 57, 84, 112, 136], "release_out/track_b_contact_sheet.png")
+          EOF
+          ls -lh release_out/
+      - name: Publish to GitHub Release v1.0-2d-cinema
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete v1.0-2d-cinema --yes || true
+          gh release create v1.0-2d-cinema release_out/* \
+            --title "Krita 6.0.1 2D Cinema Training — 24fps Master Reels" \
+            --notes "Zero-AI hand-drawn/programmatic 2D cinema animation rendered at 1280x720 24fps H.264 CRF 18 via 8-shard GitHub Actions farm."
