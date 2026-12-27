@@ -79,11 +79,11 @@ jobs:
           make_sheet("merged_frames/frames_b", [0, 28, 57, 84, 112, 136], "release_out/track_b_contact_sheet.png")
           EOF
           ls -lh release_out/
-      - name: Publish to GitHub Release v1.0-2d-cinema
+      - name: Publish to GitHub Release v2.0-2d-cinema-8plus
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete v1.0-2d-cinema --yes || true
-          gh release create v1.0-2d-cinema release_out/* \
-            --title "Krita 6.0.1 2D Cinema Training — 24fps Master Reels" \
+          gh release delete v2.0-2d-cinema-8plus --yes || true
+          gh release create v2.0-2d-cinema-8plus release_out/* \
+            --title "Krita 6.0.1 2D Cinema Training — v2.0 (8.0+/10 Art Parity) 24fps Master Reels" \
             --notes "Zero-AI hand-drawn/programmatic 2D cinema animation rendered at 1280x720 24fps H.264 CRF 18 via 8-shard GitHub Actions farm."

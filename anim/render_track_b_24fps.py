@@ -2,561 +2,565 @@ import os, sys, math, random, argparse
 import numpy as np
 from PyQt6.QtCore import Qt, QPointF, QRectF
 from PyQt6.QtGui import (
-    QGuiApplication, QImage, QPainter, QPainterPath, QColor, QBrush, QPen,
+    QGuiApplication, QImage, QColor, QPainter, QPainterPath, QPen, QBrush,
     QLinearGradient, QRadialGradient
 )
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cinema_compositor import (
-    new_layer, make_painter, qimage_to_rgba_float, blur_rgba,
-    composite_layers, save_rgb_png, chain_from_polyline, path_from_segments,
-    draw_tapered_ink, poly_path, draw_smooth_poly
+from cinema_draw_core import (
+    new_layer_image, make_painter, qimage_to_rgba, rgba_to_qimage,
+    blur_qimage, screen_composite, add_film_grain,
+    chain_from_polyline, path_from_segments,
+    draw_tapered_ink
 )
 
 W, H = 1280, 720
 TOTAL_FRAMES = 144
-INK_WARM = (44, 20, 18, 240)
-INK_SOFT = (74, 36, 26, 205)
-INK_SKIN = (122, 62, 46, 190)
-SHADOW_DIR = (-0.75, 0.55)
+INK_WARM = (44, 24, 30, 232)
+INK_SKIN = (118, 62, 58, 220)
+INK_HAIR = (42, 18, 16, 235)
+SHADOW_DIR = (-0.65, 0.76)
 
-def build_sky(t_sec, cam_x):
-    img = new_layer(W, H)
-    p = make_painter(img)
-    grad = QLinearGradient(0, 0, 0, H * 0.78)
-    grad.setColorAt(0.00, QColor(20, 24, 58))
-    grad.setColorAt(0.22, QColor(52, 40, 92))
-    grad.setColorAt(0.46, QColor(128, 66, 102))
-    grad.setColorAt(0.70, QColor(218, 122, 92))
-    grad.setColorAt(0.88, QColor(252, 188, 118))
-    grad.setColorAt(1.00, QColor(255, 224, 156))
-    p.fillRect(0, 0, W, H, grad)
+def poly_path(pts, closed=True):
+    p = QPainterPath()
+    p.moveTo(pts[0][0], pts[0][1])
+    for x, y in pts[1:]:
+        p.lineTo(x, y)
+    if closed:
+        p.closeSubpath()
+    return p
 
-    sun = QRadialGradient(910 - cam_x * 0.12, 430, 440)
-    sun.setColorAt(0.0, QColor(255, 246, 202, 220))
-    sun.setColorAt(0.32, QColor(255, 204, 122, 145))
-    sun.setColorAt(0.68, QColor(242, 134, 88, 55))
-    sun.setColorAt(1.0, QColor(242, 134, 88, 0))
-    p.fillRect(0, 0, W, H, sun)
-
-    rng = random.Random(42)
+def draw_disney_shape(p, pts, base_brush, shadow_polys=None, shadow_color=None,
+                      rim_pts=None, rim_color=(255, 226, 152, 235),
+                      ink_color=INK_WARM, w_min=1.0, w_max=2.4, tension=0.30):
+    segs = chain_from_polyline(pts, tension=tension, closed=True)
+    path = path_from_segments(segs, closed=True)
+    p.save()
+    p.setClipPath(path)
     p.setPen(Qt.PenStyle.NoPen)
-    for i in range(70):
-        sx = rng.uniform(15, W - 15) - cam_x * 0.08
-        sy = rng.uniform(10, 225)
-        sr = rng.uniform(0.6, 1.7)
-        twinkle = 0.72 + 0.28 * math.sin(t_sec * 2.8 + i * 1.3)
-        alpha = int(rng.uniform(55, 195) * max(0.0, 1.0 - sy / 235.0) * twinkle)
-        p.setBrush(QColor(255, 248, 228, alpha))
-        p.drawEllipse(QPointF(sx, sy), sr, sr)
-    p.end()
-    return img
+    p.setBrush(base_brush)
+    p.drawPath(path)
+    if shadow_polys and shadow_color is not None:
+        p.setBrush(shadow_color)
+        for sp in shadow_polys:
+            s_segs = chain_from_polyline(sp, tension=0.32, closed=True)
+            p.drawPath(path_from_segments(s_segs, closed=True))
+    if rim_pts and len(rim_pts) >= 2:
+        r_segs = chain_from_polyline(rim_pts, tension=0.32, closed=False)
+        draw_tapered_ink(p, r_segs, w_min=1.6, w_max=4.4, color=rim_color, shadow_dir=SHADOW_DIR)
+    p.restore()
+    if ink_color is not None:
+        draw_tapered_ink(p, segs, w_min=w_min, w_max=w_max, color=ink_color, shadow_dir=SHADOW_DIR)
+    return path
 
-def build_clouds(t_sec, cam_x):
-    img = new_layer(W, H)
-    p = make_painter(img)
-    p.setPen(Qt.PenStyle.NoPen)
-    rng = random.Random(303)
-    drift = t_sec * 8.5 - cam_x * 0.18
-
-    decks = [
-        (220, 145, 420, 44, QColor(88, 58, 112, 105), QColor(245, 158, 116, 110)),
-        (680, 118, 480, 48, QColor(84, 54, 108, 100), QColor(248, 174, 124, 115)),
-        (1080, 162, 420, 46, QColor(112, 68, 110, 105), QColor(255, 198, 136, 135)),
-        (420, 232, 460, 34, QColor(136, 78, 112, 95),  QColor(255, 190, 126, 125)),
-        (920, 248, 520, 36, QColor(152, 86, 110, 100), QColor(255, 212, 144, 145)),
-    ]
-    for cx, cy, span, ch, top_c, rim_c in decks:
-        for i in range(18):
-            t = (i / 17.0) - 0.5
-            px = cx + t * span + rng.uniform(-22, 22) + drift
-            py = cy - math.cos(t * math.pi) * ch * 0.45 + rng.uniform(-8, 8)
-            rx = rng.uniform(55, 125) * (1.0 - 0.35 * abs(t))
-            ry = rng.uniform(14, 30) * (1.0 - 0.25 * abs(t))
-
-            rg1 = QRadialGradient(px, py - ry * 0.2, rx)
-            rg1.setColorAt(0.0, top_c)
-            rg1.setColorAt(1.0, QColor(top_c.red(), top_c.green(), top_c.blue(), 0))
-            p.setBrush(rg1)
-            p.drawEllipse(QPointF(px, py - ry * 0.2), rx, ry * 1.3)
-
-            rg2 = QRadialGradient(px + 12, py + ry * 0.45, rx * 0.92)
-            rg2.setColorAt(0.0, rim_c)
-            rg2.setColorAt(1.0, QColor(rim_c.red(), rim_c.green(), rim_c.blue(), 0))
-            p.setBrush(rg2)
-            p.drawEllipse(QPointF(px + 12, py + ry * 0.45), rx * 0.92, ry * 0.85)
-    p.end()
-    return img
-
-def build_mountains_river_cliff(t_sec, cam_x):
-    img = new_layer(W, H)
+def build_blurred_clouds_once():
+    img = new_layer_image(W + 120, H)
     p = make_painter(img)
     p.setPen(Qt.PenStyle.NoPen)
-
-    # Multiplane Plane 1: Far alpine peaks
-    dx1 = -cam_x * 0.22
-    far_ridge = [
-        (-60 + dx1, 465), (90 + dx1, 342), (185 + dx1, 386), (315 + dx1, 286), (435 + dx1, 358),
-        (560 + dx1, 272), (690 + dx1, 352), (815 + dx1, 316), (935 + dx1, 376), (1075 + dx1, 284),
-        (1195 + dx1, 344), (1360 + dx1, 304), (1360 + dx1, 740), (-60 + dx1, 740)
+    rng = random.Random(515)
+    banks = [
+        (260, 150, 220, 42, QColor(78, 52, 122, 135), QColor(242, 154, 126, 125)),
+        (710, 118, 280, 48, QColor(70, 48, 116, 130), QColor(250, 170, 126, 135)),
+        (1100, 168, 250, 44, QColor(88, 56, 122, 135), QColor(255, 190, 132, 140)),
+        (530, 248, 210, 34, QColor(112, 66, 126, 115), QColor(255, 198, 138, 135)),
+        (950, 272, 260, 38, QColor(124, 72, 128, 115), QColor(255, 208, 146, 145)),
     ]
-    far_grad = QLinearGradient(0, 270, 0, 560)
-    far_grad.setColorAt(0.0, QColor(108, 78, 126, 230))
-    far_grad.setColorAt(0.5, QColor(152, 102, 132, 225))
-    far_grad.setColorAt(1.0, QColor(214, 152, 134, 215))
-    draw_smooth_poly(p, far_ridge, far_grad)
-
-    # Multiplane Plane 2: Mid valley & shimmering river
-    dx2 = -cam_x * 0.45
-    mid_left = [
-        (-60 + dx2, 412), (125 + dx2, 384), (295 + dx2, 422), (465 + dx2, 456), (625 + dx2, 492),
-        (755 + dx2, 518), (755 + dx2, 740), (-60 + dx2, 740)
-    ]
-    ml_grad = QLinearGradient(0, 384, 0, 720)
-    ml_grad.setColorAt(0.0, QColor(64, 54, 102, 250))
-    ml_grad.setColorAt(0.55, QColor(42, 38, 74, 255))
-    ml_grad.setColorAt(1.0, QColor(26, 26, 52, 255))
-    draw_smooth_poly(p, mid_left, ml_grad)
-
-    mid_right = [
-        (680 + dx2, 514), (835 + dx2, 472), (985 + dx2, 424), (1145 + dx2, 378), (1360 + dx2, 344),
-        (1360 + dx2, 740), (680 + dx2, 740)
-    ]
-    mr_grad = QLinearGradient(850, 344, 1180, 720)
-    mr_grad.setColorAt(0.0, QColor(82, 60, 106, 250))
-    mr_grad.setColorAt(0.45, QColor(54, 46, 86, 255))
-    mr_grad.setColorAt(1.0, QColor(24, 24, 48, 255))
-    draw_smooth_poly(p, mid_right, mr_grad)
-
-    rng = random.Random(909)
-    forest_pts = [(695 + dx2, 535)]
-    tx = 700
-    while tx <= 1340:
-        t = (tx - 700) / 600.0
-        ridge_y = 512 - t * 145
-        peak_h = rng.uniform(10, 34) * (0.55 + 0.65 * t) * (0.65 + 0.55 * math.sin(tx * 0.025) ** 2)
-        forest_pts.append((tx + dx2, ridge_y - peak_h))
-        forest_pts.append((tx + rng.uniform(6, 12) + dx2, ridge_y - peak_h * rng.uniform(0.25, 0.55)))
-        tx += rng.uniform(12, 22)
-    forest_pts.extend([(1360 + dx2, 740), (695 + dx2, 740)])
-    f_grad = QLinearGradient(700, 350, 1280, 720)
-    f_grad.setColorAt(0.0, QColor(34, 34, 66, 245))
-    f_grad.setColorAt(1.0, QColor(18, 20, 42, 255))
-    p.setBrush(f_grad)
-    p.drawPath(poly_path(forest_pts))
-
-    haze = QLinearGradient(0, 445, 0, 585)
-    haze.setColorAt(0.0, QColor(255, 204, 146, 0))
-    haze.setColorAt(0.45, QColor(255, 204, 146, 82))
-    haze.setColorAt(1.0, QColor(255, 184, 126, 0))
-    p.fillRect(0, 445, W, 140, haze)
-
-    river_pts = [
-        (852 + dx2, 474), (824 + dx2, 488), (764 + dx2, 508), (792 + dx2, 534), (724 + dx2, 568),
-        (618 + dx2, 624), (535 + dx2, 740), (775 + dx2, 740), (848 + dx2, 626), (892 + dx2, 562),
-        (848 + dx2, 524), (882 + dx2, 492), (878 + dx2, 474)
-    ]
-    riv_grad = QLinearGradient(750, 474, 690, 730)
-    riv_grad.setColorAt(0.00, QColor(255, 232, 166, 235))
-    riv_grad.setColorAt(0.30, QColor(246, 174, 112, 230))
-    riv_grad.setColorAt(0.68, QColor(168, 102, 116, 225))
-    riv_grad.setColorAt(1.00, QColor(78, 56, 94, 235))
-    draw_smooth_poly(p, river_pts, riv_grad)
-
-    # Shimmering animated water reflections
-    for i in range(38):
-        ry = rng.uniform(484, 710)
-        t = (ry - 484) / 226.0
-        cx = 842 - t * 155 + math.sin(t * 7.2) * 28 + dx2 + math.sin(t_sec * 2.5 + i) * 4.5
-        rw = rng.uniform(18, 64) * (0.35 + 0.85 * t) * (0.85 + 0.15 * math.sin(t_sec * 3.8 + i * 2.1))
-        rg = QRadialGradient(cx, ry, rw * 0.55)
-        rg.setColorAt(0.0, QColor(255, 238, 176, int(rng.uniform(75, 155))))
-        rg.setColorAt(1.0, QColor(255, 210, 130, 0))
-        p.setBrush(rg)
-        p.drawEllipse(QPointF(cx, ry), rw * 0.55, rng.uniform(2.0, 4.5))
-
-    # Multiplane Plane 3: Hero cliff overlook & swaying wind grass
-    dx3 = -cam_x * 0.85
-    cliff_pts = [
-        (-60 + dx3, 568), (95 + dx3, 560), (225 + dx3, 574), (365 + dx3, 594), (495 + dx3, 626),
-        (595 + dx3, 674), (665 + dx3, 740), (-60 + dx3, 740)
-    ]
-    cl_grad = QLinearGradient(0, 555, 380, 735)
-    cl_grad.setColorAt(0.0, QColor(48, 50, 70))
-    cl_grad.setColorAt(0.45, QColor(28, 30, 50))
-    cl_grad.setColorAt(1.0, QColor(14, 16, 32))
-    draw_smooth_poly(p, cliff_pts, cl_grad, outline_color=(20, 16, 28, 180), w_min=1.0, w_max=2.2)
-
-    grass_rim = chain_from_polyline([(10 + dx3, 566), (115 + dx3, 562), (245 + dx3, 576),
-                                     (385 + dx3, 598), (505 + dx3, 630)], tension=0.38)
-    draw_tapered_ink(p, grass_rim, w_min=2.0, w_max=5.5, color=(246, 182, 112, 135), shadow_dir=SHADOW_DIR)
-
-    for i in range(72):
-        gx = rng.uniform(5, 555) + dx3
-        t = (gx - dx3) / 555.0
-        gy = 564 + t * 78 + rng.uniform(0, 42)
-        gh = rng.uniform(14, 36)
-        sway = math.sin(t_sec * 2.6 + gx * 0.03) * 6.5
-        lean = rng.uniform(7, 20) + sway
-        blade = chain_from_polyline([(gx, gy), (gx + lean * 0.5, gy - gh * 0.55), (gx + lean, gy - gh)], tension=0.4)
-        col = (42, 62, 58, 220) if i % 3 else (126, 98, 66, 205)
-        draw_tapered_ink(p, blade, w_min=0.7, w_max=2.2, color=col, shadow_dir=SHADOW_DIR)
-        if i % 7 == 0:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(255, 224, 148, 215))
-            p.drawEllipse(QPointF(gx + lean, gy - gh), 2.5, 2.5)
+    for cx, cy, rx, ry, c_top, c_bot in banks:
+        for _ in range(14):
+            ox = rng.uniform(-rx * 0.75, rx * 0.75)
+            oy = rng.uniform(-ry * 0.45, ry * 0.45) - (1.0 - abs(ox) / (rx + 1)) * ry * 0.35
+            prx = rng.uniform(rx * 0.22, rx * 0.44)
+            pry = rng.uniform(ry * 0.42, ry * 0.85)
+            cg = QLinearGradient(cx + ox, cy + oy - pry, cx + ox, cy + oy + pry)
+            cg.setColorAt(0.0, c_top)
+            cg.setColorAt(0.75, c_bot)
+            cg.setColorAt(1.0, QColor(c_bot.red(), c_bot.green(), c_bot.blue(), 0))
+            p.setBrush(cg)
+            p.drawEllipse(QPointF(cx + ox, cy + oy), prx, pry)
     p.end()
-    return img
+    return blur_qimage(img, sigma=13.0)
 
-def draw_lantern(p, cx, cy, scale, glow_alpha=155):
-    rad = 44 * scale
-    halo = QRadialGradient(cx, cy, rad)
-    halo.setColorAt(0.0, QColor(255, 234, 148, glow_alpha))
-    halo.setColorAt(0.42, QColor(255, 168, 70, int(glow_alpha * 0.48)))
-    halo.setColorAt(1.0, QColor(255, 132, 44, 0))
+def draw_twilight_sky_and_clouds(p, t, cloud_img):
+    sky = QLinearGradient(0, 0, 0, H * 0.78)
+    sky.setColorAt(0.00, QColor(12, 18, 52))
+    sky.setColorAt(0.28, QColor(34, 34, 92))
+    sky.setColorAt(0.56, QColor(96, 54, 118))
+    sky.setColorAt(0.78, QColor(198, 102, 106))
+    sky.setColorAt(0.93, QColor(248, 168, 106))
+    sky.setColorAt(1.00, QColor(255, 220, 150))
+    p.fillRect(0, 0, W, H, sky)
+
+    sun_g = QRadialGradient(930, 500, 500)
+    sun_g.setColorAt(0.0, QColor(255, 222, 142, 138))
+    sun_g.setColorAt(0.45, QColor(242, 138, 100, 68))
+    sun_g.setColorAt(1.0, QColor(80, 40, 90, 0))
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(halo)
+    p.setBrush(sun_g)
+    p.drawRect(0, 0, W, H)
+
+    rng = random.Random(404)
+    for i in range(105):
+        sx = rng.uniform(20, W - 20)
+        sy = rng.uniform(12, 265)
+        r = rng.uniform(0.7, 2.0)
+        tw = 0.65 + 0.35 * math.sin(t * 9.0 + i * 1.7)
+        a = int(rng.uniform(75, 225) * (1.0 - sy / 295.0) * tw)
+        p.setBrush(QColor(255, 246, 224, max(18, a)))
+        p.drawEllipse(QPointF(sx, sy), r, r)
+
+    # Drifting pre-blurred gouache clouds (plane 1)
+    p.drawImage(QPointF(-40.0 + t * 28.0, 0.0), cloud_img)
+
+def draw_valley_castle_river(p, t):
+    p.setPen(Qt.PenStyle.NoPen)
+    par_far = -t * 14.0
+    far_mtn = [
+        (-20, 540), (75, 455), (145, 428), (210, 446), (295, 462), (385, 412),
+        (468, 362), (528, 386), (595, 418), (685, 426), (765, 385), (842, 344),
+        (908, 376), (985, 398), (1075, 412), (1145, 368), (1198, 352), (1252, 384),
+        (1320, 402), (1320, 725), (-20, 725)
+    ]
+    far_s = [(x + par_far, y) for x, y in far_mtn]
+    fg = QLinearGradient(0, 340, 0, 580)
+    fg.setColorAt(0.0, QColor(102, 70, 128))
+    fg.setColorAt(0.55, QColor(140, 90, 138))
+    fg.setColorAt(1.0, QColor(206, 134, 138))
+    p.setBrush(fg)
+    p.drawPath(path_from_segments(chain_from_polyline(far_s, tension=0.22, closed=True), closed=True))
+
+    for facet in [
+        [(468, 362), (528, 386), (595, 418), (545, 448), (495, 415)],
+        [(842, 344), (908, 376), (968, 415), (905, 440), (868, 395)],
+        [(1198, 352), (1252, 384), (1295, 402), (1260, 442), (1218, 402)],
+    ]:
+        p.setBrush(QColor(242, 168, 134, 72))
+        p.drawPath(poly_path([(x + par_far, y) for x, y in facet]))
+
+    # Distant twinkling fairy-tale castle silhouette
+    cx, cy = 976 + par_far * 1.15, 392
+    p.setBrush(QColor(58, 40, 88, 238))
+    crag = [(cx - 95, cy + 78), (cx - 72, cy + 36), (cx - 48, cy + 12),
+            (cx + 46, cy + 12), (cx + 76, cy + 38), (cx + 108, cy + 78)]
+    p.drawPath(path_from_segments(chain_from_polyline(crag, tension=0.25, closed=True), closed=True))
+    for sx, sy, sw, sh, roof_h in [
+        (cx - 40, cy + 14, 13, 34, 24), (cx - 20, cy + 10, 17, 48, 34),
+        (cx, cy + 8, 21, 66, 46), (cx + 22, cy + 12, 15, 46, 32), (cx + 40, cy + 16, 12, 30, 22),
+    ]:
+        p.drawRect(QRectF(sx - sw/2, sy - sh, sw, sh))
+        p.drawPath(poly_path([(sx - sw*0.68, sy - sh), (sx, sy - sh - roof_h), (sx + sw*0.68, sy - sh)]))
+    for wi, (wx, wy) in enumerate([(cx - 40, cy - 6), (cx - 20, cy - 16), (cx, cy - 28), (cx, cy - 12),
+                                    (cx + 22, cy - 14), (cx - 10, cy + 4), (cx + 12, cy + 4)]):
+        tw = 0.78 + 0.22 * math.sin(t * 11.0 + wi * 2.1)
+        p.setBrush(QColor(255, 228, 138, int(242 * tw)))
+        p.drawEllipse(QPointF(wx, wy), 2.0, 2.9)
+
+    mist1 = QLinearGradient(0, 415, 0, 565)
+    mist1.setColorAt(0.0, QColor(255, 200, 146, 0))
+    mist1.setColorAt(0.5, QColor(255, 194, 146, 102))
+    mist1.setColorAt(1.0, QColor(148, 92, 134, 0))
+    p.setBrush(mist1)
+    p.drawRect(0, 415, W, 155)
+
+    # Plane 3: Midground hills & pine silhouettes
+    par_mid = -t * 28.0
+    left_hill = [(x + par_mid, y) for x, y in [(-20, 472), (135, 442), (340, 492), (560, 548), (680, 620), (-20, 725)]]
+    lg = QLinearGradient(0, 440, 0, 680)
+    lg.setColorAt(0.0, QColor(64, 46, 98))
+    lg.setColorAt(1.0, QColor(30, 22, 54))
+    p.setBrush(lg)
+    p.drawPath(path_from_segments(chain_from_polyline(left_hill, tension=0.28, closed=True), closed=True))
+
+    right_hill = [(x + par_mid, y) for x, y in [(640, 540), (850, 456), (1055, 434), (1325, 468), (1325, 725), (560, 725)]]
+    rg = QLinearGradient(640, 434, 1295, 725)
+    rg.setColorAt(0.0, QColor(70, 50, 100))
+    rg.setColorAt(0.5, QColor(40, 28, 68))
+    rg.setColorAt(1.0, QColor(20, 14, 38))
+    p.setBrush(rg)
+    p.drawPath(path_from_segments(chain_from_polyline(right_hill, tension=0.28, closed=True), closed=True))
+
+    rng = random.Random(71)
+    p.setBrush(QColor(46, 32, 74, 215))
+    for px0 in range(745, 1315, 18):
+        pt = (px0 - 745) / 535.0
+        base_y = 486 - math.sin(min(1.0, pt) * math.pi) * 48 + rng.uniform(-3, 5)
+        th = rng.uniform(16, 30)
+        px = px0 + par_mid
+        p.drawPath(poly_path([(px - 5, base_y + 8), (px, base_y - th), (px + 5, base_y + 8)]))
+
+    river = [(x + par_mid, y) for x, y in [
+        (780, 502), (710, 522), (618, 558), (748, 608), (945, 658), (1120, 725),
+        (825, 725), (640, 655), (508, 578), (632, 524), (748, 498)
+    ]]
+    riv_g = QLinearGradient(600, 498, 950, 725)
+    riv_g.setColorAt(0.0, QColor(255, 208, 138, 224))
+    riv_g.setColorAt(0.45, QColor(238, 148, 122, 208))
+    riv_g.setColorAt(1.0, QColor(98, 66, 124, 218))
+    p.setBrush(riv_g)
+    p.drawPath(path_from_segments(chain_from_polyline(river, tension=0.35, closed=True), closed=True))
+
+    # Shimmering animated water ripples
+    rng = random.Random(55)
+    for ri in range(46):
+        ry = rng.uniform(515, 705)
+        rx = 650 + (ry - 515) * 1.15 + rng.uniform(-72, 72) + par_mid + math.sin(t * 10.0 + ri) * 6.0
+        rw = rng.uniform(16, 54) * (0.85 + 0.15 * math.cos(t * 12.0 + ri))
+        p.setBrush(QColor(255, 226, 154, int(rng.uniform(95, 195))))
+        p.drawEllipse(QPointF(rx, ry), rw, rng.uniform(1.5, 3.0))
+
+    # Plane 4: Foreground mossy overlook cliff
+    cliff = [(-20, 600), (140, 578), (345, 588), (528, 634), (625, 730), (-20, 730)]
+    cl_g = QLinearGradient(0, 575, 450, 730)
+    cl_g.setColorAt(0.0, QColor(52, 42, 74))
+    cl_g.setColorAt(0.35, QColor(32, 26, 50))
+    cl_g.setColorAt(1.0, QColor(14, 12, 26))
+    draw_disney_shape(p, cliff, cl_g,
+                      rim_pts=[(140, 578), (345, 588), (528, 634)],
+                      rim_color=(255, 196, 128, 155), ink_color=(22, 16, 34, 210), w_min=1.2, w_max=2.4)
+
+def draw_paper_lantern(p, cx, cy, scale, alpha=255, detailed=False):
+    rad = 44.0 * scale
+    ag = QRadialGradient(cx, cy, rad)
+    ag.setColorAt(0.0, QColor(255, 214, 118, int(alpha * 0.65)))
+    ag.setColorAt(0.5, QColor(255, 154, 68, int(alpha * 0.25)))
+    ag.setColorAt(1.0, QColor(255, 120, 40, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(ag)
     p.drawEllipse(QPointF(cx, cy), rad, rad)
 
-    w_top = 8.2 * scale
-    w_bot = 6.2 * scale
-    h_lan = 19.5 * scale
-    body = poly_path([
-        (cx - w_top, cy - h_lan * 0.5),
-        (cx + w_top, cy - h_lan * 0.5),
-        (cx + w_bot, cy + h_lan * 0.5),
-        (cx - w_bot, cy + h_lan * 0.5),
-    ])
-    b_grad = QLinearGradient(cx, cy - h_lan * 0.5, cx, cy + h_lan * 0.5)
-    b_grad.setColorAt(0.0, QColor(242, 146, 56, 245))
-    b_grad.setColorAt(0.45, QColor(255, 206, 102, 250))
-    b_grad.setColorAt(0.82, QColor(255, 246, 188, 255))
-    b_grad.setColorAt(1.0, QColor(255, 222, 128, 245))
-    p.setBrush(b_grad)
-    p.drawPath(body)
+    w, h = 19.0 * scale, 26.0 * scale
+    body = [
+        (cx - w * 0.86, cy - h * 0.50), (cx + w * 0.86, cy - h * 0.50),
+        (cx + w * 0.62, cy + h * 0.50), (cx - w * 0.62, cy + h * 0.50),
+    ]
+    lg = QRadialGradient(cx, cy + h * 0.16, h * 0.85)
+    lg.setColorAt(0.00, QColor(255, 252, 224, alpha))
+    lg.setColorAt(0.42, QColor(255, 206, 102, alpha))
+    lg.setColorAt(0.82, QColor(238, 128, 52, alpha))
+    lg.setColorAt(1.00, QColor(186, 76, 36, alpha))
+    p.setBrush(lg)
+    p.drawPath(poly_path(body))
 
-    if scale >= 0.75:
-        p.setPen(QPen(QColor(168, 86, 36, 135), max(0.7, 0.85 * scale)))
+    if detailed:
+        p.setPen(QPen(QColor(138, 56, 26, 175), 1.6))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(body)
-        p.drawLine(QPointF(cx, cy - h_lan * 0.48), QPointF(cx, cy + h_lan * 0.48))
+        p.drawPath(poly_path(body))
+        p.drawLine(QPointF(cx - w * 0.78, cy - h * 0.16), QPointF(cx + w * 0.78, cy - h * 0.16))
+        p.drawLine(QPointF(cx - w * 0.70, cy + h * 0.18), QPointF(cx + w * 0.70, cy + h * 0.18))
+        p.setPen(QPen(QColor(255, 240, 172, 170), 1.4))
+        p.drawEllipse(QPointF(cx, cy - h * 0.04), w * 0.28, w * 0.28)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(112, 46, 24, 210))
+        p.drawEllipse(QPointF(cx, cy + h * 0.50), w * 0.62, h * 0.12)
+        p.setBrush(QColor(255, 254, 232, 250))
+        p.drawEllipse(QPointF(cx, cy + h * 0.44), w * 0.24, h * 0.14)
 
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(255, 255, 232, 255))
-    p.drawEllipse(QPointF(cx, cy + h_lan * 0.28), 2.4 * scale, 3.0 * scale)
+def draw_lantern_river(p, t, foreground=False):
+    rng = random.Random(909 if not foreground else 999)
+    if not foreground:
+        for i in range(95):
+            u = i / 95.0
+            lx0 = rng.uniform(460, 1260) if u > 0.25 else rng.uniform(60, 1240)
+            ly0 = rng.uniform(25, 535)
+            sc = rng.uniform(0.22, 0.86) * (0.55 + 0.65 * (1.0 - ly0 / 580.0))
+            a = int(rng.uniform(165, 245))
+            speed = 52.0 + 78.0 * sc
+            ly = (ly0 - t * speed) % 560.0
+            lx = lx0 + math.sin(t * 5.0 + i * 1.3) * (10.0 + 12.0 * sc) - t * 18.0 * sc
+            if (260 < lx < 640 and 120 < ly < 420) or (910 < lx < 1035 and 305 < ly < 425):
+                continue
+            draw_paper_lantern(p, lx, ly, sc, alpha=a, detailed=(sc > 0.72))
+    else:
+        # Hero lantern gently ascending & swaying from her fingertips!
+        hlx = 664.0 + t * 22.0 + math.sin(t * 6.0) * 6.0
+        hly = 250.0 - t * 42.0 + math.cos(t * 5.0) * 4.0
+        draw_paper_lantern(p, hlx, hly, 2.35, alpha=255, detailed=True)
+        for i, (lx0, ly0, sc, a) in enumerate([
+            (1165, 585, 1.55, 225), (108, 155, 1.12, 195),
+            (1195, 175, 1.05, 205), (885, 655, 1.35, 215),
+        ]):
+            ly = ly0 - t * (95.0 * sc)
+            lx = lx0 + math.sin(t * 4.5 + i) * 14.0 - t * 24.0
+            draw_paper_lantern(p, lx, ly, sc, alpha=a, detailed=True)
 
-def build_lanterns_mid(t_sec, cam_x):
-    img = new_layer(W, H)
-    p = make_painter(img)
-    rng = random.Random(2026)
+def draw_disney_heroine_b5(p, f):
+    t = f / float(TOTAL_FRAMES)
+    t2 = (f // 2) / 72.0  # on-2s breeze through hair & cloak!
+    breeze = math.sin(t2 * 10.0) * 10.0
+    breeze2 = math.cos(t2 * 8.0) * 7.0
+    arm_lift = -math.sin(t * math.pi * 0.85) * 14.0  # gentle awe lift following the hero lantern!
 
-    lanterns = []
-    for i in range(85):
-        t = i / 84.0
-        base_x = 470 + t * 775 + rng.uniform(-165, 165)
-        base_y = 610 - t * 540 + rng.uniform(-52, 52)
-        sc = rng.uniform(0.28, 0.96) * (0.65 + 0.55 * (1.0 - abs(t - 0.5)))
-        rise_spd = 16.0 + sc * 24.0
-        sway = math.sin(t_sec * (1.1 + sc * 0.8) + i * 0.9) * (9.0 * sc + 3.0)
-        lx = base_x + sway - cam_x * (0.35 + sc * 0.35)
-        ly = base_y - t_sec * rise_spd
-        flicker = 0.88 + 0.12 * math.sin(t_sec * 9.0 + i * 2.3)
-        lanterns.append((sc, lx, ly, flicker))
+    # 3-frame authentic Disney eye blinks at frames 56..58 and 118..120!
+    blink = 0.0
+    for bf in (57, 119):
+        if f == bf:
+            blink = 1.0
+        elif abs(f - bf) == 1:
+            blink = 0.55
 
-    lanterns.sort(key=lambda x: x[0])
-    for sc, lx, ly, fl in lanterns:
-        if -60 <= ly <= H + 60:
-            draw_lantern(p, lx, ly, sc, glow_alpha=int((120 + sc * 55) * fl))
-    p.end()
-    return img
+    hair_grad = QLinearGradient(170, 200, 445, 520)
+    hair_grad.setColorAt(0.00, QColor(56, 20, 22))
+    hair_grad.setColorAt(0.45, QColor(112, 40, 32))
+    hair_grad.setColorAt(0.82, QColor(172, 74, 42))
+    hair_grad.setColorAt(1.00, QColor(246, 176, 98))
 
-def build_heroine(frame_idx, cam_x):
-    # Animate Disney heroine on 2s with phase-lagged billowing cloak & windswept hair + natural 3-frame blink!
-    f2 = (frame_idx // 2) * 2
-    t2 = f2 / 24.0
-    dx = -cam_x * 0.85
-    breath = math.sin(t2 * 1.9) * 2.6
-    arm_lift = math.sin(t2 * 0.85) * 8.0 - t2 * 3.8  # follows rising hero lantern!
-    # Phase-lagged wind wave for cloak & hair (3-5 frame overlap!)
-    w1 = math.sin(t2 * 2.6) * 14.0
-    w2 = math.sin(t2 * 2.6 - 0.85) * 20.0
-    w3 = math.sin(t2 * 2.6 - 1.55) * 16.0
-    blinking = frame_idx in (56, 57, 58, 118, 119, 120)
-
-    img = new_layer(W, H)
-    p = make_painter(img)
-
-    # 1. FAR BILLOWING CRIMSON CLOAK (trailing wave motion)
-    cloak_back = [
-        (322 + dx, 306 + breath), (255 + dx + w1 * 0.4, 344 + w1 * 0.2),
-        (176 + dx + w2 * 0.6, 412 + w2 * 0.35), (102 + dx + w2 * 0.9, 488 + w3 * 0.5),
-        (74 + dx + w3 * 1.1, 562 + w3 * 0.4), (134 + dx + w2 * 0.6, 586 + w3 * 0.3),
-        (218 + dx + w1 * 0.4, 574), (312 + dx, 594), (376 + dx, 548), (358 + dx, 368)
-    ]
-    cb_grad = QLinearGradient(85 + dx, 315, 360 + dx, 585)
-    cb_grad.setColorAt(0.0, QColor(136, 26, 40))
-    cb_grad.setColorAt(0.55, QColor(98, 18, 32))
-    cb_grad.setColorAt(1.0, QColor(62, 12, 24))
-    draw_smooth_poly(p, cloak_back, cb_grad, outline_color=INK_WARM, w_min=1.2, w_max=2.6)
-
-    # 2. BACK FLOWING CHESTNUT-AUBURN HAIR LOCKS
-    hair_back = [
-        (348 + dx, 224 + breath), (294 + dx + w1 * 0.4, 248 + w1 * 0.25),
-        (236 + dx + w2 * 0.7, 306 + w2 * 0.35), (174 + dx + w3 * 1.1, 376 + w3 * 0.55),
-        (196 + dx + w3 * 0.9, 398 + w3 * 0.45), (246 + dx + w2 * 0.5, 372 + w2 * 0.3),
-        (298 + dx + w1 * 0.3, 336), (352 + dx, 294 + breath)
-    ]
-    hb_grad = QLinearGradient(180 + dx, 228, 355 + dx, 395)
-    hb_grad.setColorAt(0.0, QColor(118, 54, 30))
-    hb_grad.setColorAt(0.6, QColor(80, 34, 20))
-    hb_grad.setColorAt(1.0, QColor(52, 20, 14))
-    draw_smooth_poly(p, hair_back, hb_grad, outline_color=INK_WARM, w_min=1.0, w_max=2.2)
-
-    # 3. OPAQUE FLOWING TEAL-EMERALD GOWN SKIRT
-    skirt_pts = [
-        (322 + dx, 412 + breath * 0.4), (376 + dx, 410 + breath * 0.4),
-        (416 + dx + w1 * 0.15, 492), (452 + dx + w2 * 0.25, 608),
-        (392 + dx, 628), (316 + dx, 622), (242 + dx + w2 * 0.25, 604), (284 + dx, 502)
-    ]
-    sk_grad = QLinearGradient(250 + dx, 412, 452 + dx, 620)
-    sk_grad.setColorAt(0.00, QColor(24, 78, 88))
-    sk_grad.setColorAt(0.52, QColor(38, 114, 120))
-    sk_grad.setColorAt(0.86, QColor(86, 158, 148))
-    sk_grad.setColorAt(1.00, QColor(186, 204, 148))
-    draw_smooth_poly(p, skirt_pts, sk_grad, outline_color=INK_WARM, w_min=1.2, w_max=2.6)
-
-    for fpts in [
-        [(336 + dx, 424), (318 + dx, 514), (294 + dx + w2 * 0.15, 610)],
-        [(356 + dx, 422), (362 + dx, 514), (370 + dx, 618)],
-        [(374 + dx, 424), (402 + dx, 512), (428 + dx + w2 * 0.18, 602)],
+    # 1. CASCADING BACK HAIR
+    for wave_pts, col_sh in [
+        ([(346, 208), (288, 248 + breeze * 0.2), (254, 316 + breeze * 0.5),
+          (192 + breeze2 * 0.5, 374 + breeze * 0.8), (168 + breeze2, 434 + breeze),
+          (218, 412 + breeze * 0.7), (252, 466 + breeze * 0.9), (294, 420 + breeze * 0.5),
+          (318, 344), (366, 260)], QColor(34, 12, 22, 155)),
+        ([(358, 224), (312, 278), (288, 348 + breeze * 0.4), (242 + breeze2 * 0.5, 428 + breeze * 0.7),
+          (272, 488 + breeze * 0.8), (318, 452 + breeze * 0.4), (346, 378), (378, 286)], QColor(42, 16, 24, 135)),
     ]:
-        draw_tapered_ink(p, chain_from_polyline(fpts, tension=0.38), w_min=0.8, w_max=1.8,
-                         color=(20, 52, 60, 175), shadow_dir=SHADOW_DIR)
+        draw_disney_shape(p, wave_pts, hair_grad,
+                          shadow_polys=[wave_pts[2:7]], shadow_color=col_sh,
+                          rim_pts=wave_pts[0:4], rim_color=(244, 164, 92, 165),
+                          ink_color=INK_HAIR, w_min=1.1, w_max=2.4, tension=0.38)
 
-    # 4. SLENDER FITTED VELVET BODICE & GOLDEN CORSET SASH
-    bodice_pts = [
-        (332 + dx, 308 + breath), (374 + dx, 312 + breath), (386 + dx, 354 + breath * 0.7),
-        (376 + dx, 414 + breath * 0.4), (322 + dx, 414 + breath * 0.4), (318 + dx, 356 + breath * 0.7)
+    # 2. CRIMSON VELVET CLOAK
+    cloak = [
+        (344, 304), (272, 348), (210 + breeze2 * 0.4, 462), (144 + breeze2 * 0.8, 620), (176, 735),
+        (488, 735), (464, 548), (446, 405), (424, 314)
     ]
-    bd_grad = QLinearGradient(318 + dx, 308, 386 + dx, 414)
-    bd_grad.setColorAt(0.0, QColor(28, 72, 84))
-    bd_grad.setColorAt(0.65, QColor(46, 108, 116))
-    bd_grad.setColorAt(1.0, QColor(134, 162, 138))
-    draw_smooth_poly(p, bodice_pts, bd_grad, outline_color=INK_WARM, w_min=1.1, w_max=2.3)
+    ck_g = QLinearGradient(160, 310, 480, 730)
+    ck_g.setColorAt(0.00, QColor(86, 18, 40))
+    ck_g.setColorAt(0.50, QColor(148, 28, 50))
+    ck_g.setColorAt(0.86, QColor(198, 52, 62))
+    ck_g.setColorAt(1.00, QColor(246, 158, 96))
+    draw_disney_shape(p, cloak, ck_g,
+                      shadow_polys=[
+                          [(272, 348), (210, 462), (144, 620), (238, 735), (314, 522), (344, 365)],
+                          [(368, 465), (332, 618), (322, 735), (392, 735), (412, 560)],
+                      ],
+                      shadow_color=QColor(50, 12, 30, 155),
+                      rim_pts=[(424, 316), (446, 405), (464, 548), (484, 725)],
+                      rim_color=(255, 212, 134, 225), ink_color=INK_WARM, w_min=1.3, w_max=2.7, tension=0.28)
+    draw_tapered_ink(p, chain_from_polyline([(418, 322), (438, 408), (456, 550), (474, 722)], tension=0.3),
+                     w_min=2.0, w_max=4.2, color=(246, 198, 98, 228), shadow_dir=SHADOW_DIR)
 
-    sash_pts = [(321 + dx, 398 + breath * 0.4), (378 + dx, 396 + breath * 0.4),
-                (380 + dx, 414 + breath * 0.4), (320 + dx, 416 + breath * 0.4)]
-    sash_grad = QLinearGradient(320 + dx, 396, 380 + dx, 415)
-    sash_grad.setColorAt(0.0, QColor(186, 132, 52))
-    sash_grad.setColorAt(0.65, QColor(246, 200, 96))
-    sash_grad.setColorAt(1.0, QColor(255, 236, 152))
-    draw_smooth_poly(p, sash_pts, sash_grad, outline_color=INK_SOFT, w_min=0.8, w_max=1.7)
+    # 3. IVORY BLOUSE + FITTED VELVET CORSET
+    blouse = [(376, 308), (432, 316), (444, 376), (370, 378)]
+    bd_g = QLinearGradient(370, 308, 446, 385)
+    bd_g.setColorAt(0.0, QColor(204, 180, 178))
+    bd_g.setColorAt(0.6, QColor(248, 234, 216))
+    bd_g.setColorAt(1.0, QColor(255, 224, 170))
+    draw_disney_shape(p, blouse, bd_g, ink_color=INK_WARM, w_min=1.0, w_max=2.0, tension=0.24)
 
-    # 5. NECK
-    neck_pts = [(346 + dx, 274 + breath), (368 + dx, 276 + breath),
-                (370 + dx, 314 + breath), (340 + dx, 314 + breath)]
-    nk_grad = QLinearGradient(340 + dx, 276, 370 + dx, 312)
-    nk_grad.setColorAt(0.0, QColor(216, 162, 134))
-    nk_grad.setColorAt(0.65, QColor(248, 200, 168))
-    nk_grad.setColorAt(1.0, QColor(255, 226, 188))
-    draw_smooth_poly(p, neck_pts, nk_grad, outline_color=INK_SKIN, w_min=0.8, w_max=1.6)
+    corset = [(368, 372), (442, 370), (448, 422), (434, 488), (376, 484), (362, 424)]
+    cor_g = QLinearGradient(362, 370, 448, 488)
+    cor_g.setColorAt(0.0, QColor(68, 18, 44))
+    cor_g.setColorAt(0.6, QColor(124, 26, 54))
+    cor_g.setColorAt(1.0, QColor(218, 92, 78))
+    draw_disney_shape(p, corset, cor_g,
+                      shadow_polys=[[(362, 374), (394, 374), (392, 486), (376, 484)]],
+                      shadow_color=QColor(38, 10, 28, 150),
+                      rim_pts=[(442, 372), (448, 422), (434, 486)],
+                      rim_color=(255, 214, 134, 215), ink_color=INK_WARM, w_min=1.1, w_max=2.2, tension=0.26)
+    draw_tapered_ink(p, chain_from_polyline([(370, 372), (408, 376), (442, 370)]), w_min=1.4, w_max=2.8, color=(248, 202, 104, 235))
+    draw_tapered_ink(p, chain_from_polyline([(376, 482), (408, 492), (434, 484)]), w_min=1.4, w_max=2.8, color=(248, 202, 104, 235))
+    for ly in (392, 416, 440, 464):
+        draw_tapered_ink(p, chain_from_polyline([(412, ly), (432, ly + 8)]), w_min=0.9, w_max=1.6, color=(252, 214, 122, 215))
 
-    # 6. DRAPED FRONT CRIMSON CLOAK CAPELET
-    cloak_front = [
-        (320 + dx, 306 + breath), (354 + dx, 312 + breath), (344 + dx, 344 + breath),
-        (312 + dx + w1 * 0.25, 414), (254 + dx + w2 * 0.45, 492 + w2 * 0.2),
-        (188 + dx + w3 * 0.65, 536 + w3 * 0.3), (176 + dx + w3 * 0.6, 512 + w3 * 0.25),
-        (226 + dx + w2 * 0.35, 424), (274 + dx + w1 * 0.2, 342)
+    p.setPen(QPen(QColor(*INK_WARM), 1.3))
+    p.setBrush(QColor(252, 206, 98))
+    p.drawEllipse(QPointF(402, 322), 10.0, 8.0)
+    p.setBrush(QColor(214, 48, 62))
+    p.drawEllipse(QPointF(402, 322), 5.0, 4.0)
+
+    # 4. NECK & GLEN KEANE 3/4 FACE + 3-FRAME BLINK
+    neck = [(368, 258), (402, 260), (414, 318), (368, 312)]
+    nk_g = QLinearGradient(368, 260, 414, 316)
+    nk_g.setColorAt(0.0, QColor(208, 164, 152))
+    nk_g.setColorAt(0.65, QColor(250, 214, 194))
+    nk_g.setColorAt(1.0, QColor(255, 226, 180))
+    draw_disney_shape(p, neck, nk_g,
+                      shadow_polys=[[(368, 258), (402, 260), (396, 286), (368, 282)]],
+                      shadow_color=QColor(156, 102, 106, 145), ink_color=INK_SKIN, w_min=0.9, w_max=1.8, tension=0.22)
+
+    face = [
+        (356, 184), (404, 178), (434, 194), (442, 214),
+        (456, 232), (445, 240), (449, 247), (444, 252), (446, 258),
+        (438, 272), (414, 276), (382, 262), (358, 236), (352, 208)
     ]
-    cf_grad = QLinearGradient(180 + dx, 306, 354 + dx, 526)
-    cf_grad.setColorAt(0.0, QColor(148, 30, 44))
-    cf_grad.setColorAt(0.52, QColor(198, 48, 60))
-    cf_grad.setColorAt(0.90, QColor(238, 110, 74))
-    cf_grad.setColorAt(1.0, QColor(255, 178, 108))
-    draw_smooth_poly(p, cloak_front, cf_grad, outline_color=INK_WARM, w_min=1.1, w_max=2.5)
+    fc_g = QLinearGradient(352, 180, 458, 274)
+    fc_g.setColorAt(0.00, QColor(202, 156, 150))
+    fc_g.setColorAt(0.50, QColor(252, 218, 198))
+    fc_g.setColorAt(0.86, QColor(255, 234, 208))
+    fc_g.setColorAt(1.00, QColor(255, 226, 156))
+    draw_disney_shape(p, face, fc_g,
+                      shadow_polys=[[(352, 196), (386, 196), (388, 264), (358, 236)]],
+                      shadow_color=QColor(162, 108, 118, 105),
+                      rim_pts=[(434, 196), (454, 232), (446, 256), (438, 271)],
+                      rim_color=(255, 234, 168, 235), ink_color=INK_SKIN, w_min=0.9, w_max=1.9, tension=0.26)
 
-    p.setPen(QPen(QColor(*INK_SOFT), 1.2))
-    p.setBrush(QColor(250, 208, 100))
-    p.drawEllipse(QPointF(352 + dx, 314 + breath), 5.8, 5.8)
-
-    # 7. OUTSTRETCHED ARM & SCULPTED HAND (gently lifting toward the rising hero lantern!)
-    sleeve_pts = [
-        (362 + dx, 314 + breath), (392 + dx, 312 + breath + arm_lift * 0.15),
-        (432 + dx, 326 + breath + arm_lift * 0.35), (426 + dx, 354 + breath + arm_lift * 0.35),
-        (384 + dx, 352 + breath + arm_lift * 0.15), (358 + dx, 338 + breath)
-    ]
-    sl_grad = QLinearGradient(360 + dx, 312, 432 + dx, 354)
-    sl_grad.setColorAt(0.0, QColor(224, 202, 184))
-    sl_grad.setColorAt(0.6, QColor(250, 236, 214))
-    sl_grad.setColorAt(1.0, QColor(255, 248, 224))
-    draw_smooth_poly(p, sleeve_pts, sl_grad, outline_color=INK_SOFT, w_min=0.9, w_max=1.9)
-
-    hy = breath + arm_lift
-    forearm_pts = [
-        (422 + dx, 330 + breath + arm_lift * 0.35), (476 + dx, 316 + breath + arm_lift * 0.72),
-        (512 + dx, 305 + hy), (516 + dx, 318 + hy),
-        (480 + dx, 334 + breath + arm_lift * 0.72), (422 + dx, 350 + breath + arm_lift * 0.35)
-    ]
-    fa_grad = QLinearGradient(422 + dx, 316, 516 + dx, 344)
-    fa_grad.setColorAt(0.0, QColor(226, 174, 144))
-    fa_grad.setColorAt(0.65, QColor(250, 204, 172))
-    fa_grad.setColorAt(1.0, QColor(255, 234, 194))
-    draw_smooth_poly(p, forearm_pts, fa_grad, outline_color=INK_SKIN, w_min=0.8, w_max=1.6)
-
-    palm_pts = [(508 + dx, 305 + hy), (528 + dx, 297 + hy), (542 + dx, 305 + hy),
-                (534 + dx, 318 + hy), (514 + dx, 318 + hy)]
-    draw_smooth_poly(p, palm_pts, QColor(255, 218, 184), outline_color=INK_SKIN, w_min=0.75, w_max=1.4)
-    thumb_pts = [(514 + dx, 304 + hy), (524 + dx, 290 + hy), (534 + dx, 288 + hy),
-                 (533 + dx, 296 + hy), (522 + dx, 305 + hy)]
-    draw_smooth_poly(p, thumb_pts, QColor(255, 228, 192), outline_color=INK_SKIN, w_min=0.65, w_max=1.2)
-    for fpts in [
-        [(528 + dx, 299 + hy), (549 + dx, 289 + hy), (557 + dx, 291 + hy), (554 + dx, 296 + hy), (534 + dx, 304 + hy)],
-        [(534 + dx, 303 + hy), (557 + dx, 296 + hy), (563 + dx, 299 + hy), (559 + dx, 304 + hy), (537 + dx, 308 + hy)],
-        [(535 + dx, 308 + hy), (555 + dx, 305 + hy), (559 + dx, 309 + hy), (554 + dx, 312 + hy), (535 + dx, 313 + hy)],
-        [(532 + dx, 313 + hy), (548 + dx, 314 + hy), (551 + dx, 317 + hy), (546 + dx, 320 + hy), (530 + dx, 318 + hy)],
-    ]:
-        draw_smooth_poly(p, fpts, QColor(255, 224, 188), outline_color=INK_SKIN, w_min=0.6, w_max=1.15)
-
-    # 8. HEAD & EXPRESSIVE FACE (with 3-frame Disney blink!)
-    head_pts = [
-        (344 + dx, 222 + breath), (370 + dx, 215 + breath), (392 + dx, 228 + breath),
-        (397 + dx, 247 + breath), (395 + dx, 263 + breath), (384 + dx, 279 + breath),
-        (366 + dx, 286 + breath), (348 + dx, 278 + breath), (338 + dx, 255 + breath)
-    ]
-    face_grad = QLinearGradient(340 + dx, 222, 397 + dx, 278)
-    face_grad.setColorAt(0.0, QColor(224, 170, 142))
-    face_grad.setColorAt(0.55, QColor(252, 208, 178))
-    face_grad.setColorAt(0.88, QColor(255, 226, 192))
-    face_grad.setColorAt(1.0, QColor(255, 246, 208))
-    draw_smooth_poly(p, head_pts, face_grad, outline_color=INK_SKIN, w_min=0.85, w_max=1.75)
-
-    blush = QRadialGradient(379 + dx, 260 + breath, 12)
-    blush.setColorAt(0.0, QColor(242, 128, 114, 110))
-    blush.setColorAt(1.0, QColor(242, 128, 114, 0))
+    blush = QRadialGradient(420, 244, 16)
+    blush.setColorAt(0.0, QColor(238, 128, 124, 92))
+    blush.setColorAt(1.0, QColor(238, 128, 124, 0))
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(blush)
-    p.drawEllipse(QPointF(379 + dx, 260 + breath), 12, 8.5)
+    p.drawEllipse(QPointF(420, 244), 16, 11)
+    p.setBrush(QColor(216, 112, 112, 175))
+    p.drawPath(poly_path([(436, 248), (448, 246), (446, 256), (438, 256)]))
+    draw_tapered_ink(p, chain_from_polyline([(434, 250), (444, 251)]), w_min=0.7, w_max=1.4, color=(136, 56, 62, 225))
 
-    if blinking:
-        # Closed happy Disney eyelash arc during 3-frame blink!
-        draw_tapered_ink(p, chain_from_polyline([(375 + dx, 248 + breath), (383 + dx, 251 + breath), (391 + dx, 248 + breath)], tension=0.4),
-                         w_min=1.0, w_max=2.5, color=INK_WARM, shadow_dir=SHADOW_DIR)
+    if blink >= 0.9:
+        # Closed serene Disney blink curve!
+        draw_tapered_ink(p, chain_from_polyline([(405, 223), (423, 227), (440, 223)]), w_min=1.6, w_max=3.8, color=(38, 18, 20, 245))
+        draw_tapered_ink(p, chain_from_polyline([(407, 223), (401, 220)]), w_min=0.8, w_max=1.8, color=(38, 18, 20, 235))
     else:
-        p.setBrush(QColor(255, 252, 248))
-        p.drawEllipse(QPointF(383 + dx, 248 + breath), 7.6, 6.0)
-        iris_grad = QRadialGradient(385 + dx, 248 + breath, 5.2)
-        iris_grad.setColorAt(0.0, QColor(74, 42, 22))
-        iris_grad.setColorAt(0.55, QColor(148, 86, 36))
-        iris_grad.setColorAt(1.0, QColor(228, 162, 74))
-        p.setBrush(iris_grad)
-        p.drawEllipse(QPointF(385.2 + dx, 248 + breath), 4.5, 5.0)
-        p.setBrush(QColor(26, 16, 14))
-        p.drawEllipse(QPointF(385.8 + dx, 248 + breath), 2.1, 2.6)
-        p.setBrush(QColor(255, 250, 220))
-        p.drawEllipse(QPointF(387.0 + dx, 245.6 + breath), 1.8, 1.8)
-        p.drawEllipse(QPointF(383.2 + dx, 250.2 + breath), 0.85, 0.85)
-        draw_tapered_ink(p, chain_from_polyline([(375 + dx, 247 + breath), (382 + dx, 242 + breath), (391 + dx, 244 + breath)], tension=0.4),
-                         w_min=0.9, w_max=2.4, color=INK_WARM, shadow_dir=SHADOW_DIR)
+        p.setPen(Qt.PenStyle.NoPen)
+        top_drop = blink * 9.0
+        p.setBrush(QColor(254, 252, 248))
+        p.drawPath(path_from_segments(chain_from_polyline([
+            (408, 220 + top_drop * 0.4), (424, 211 + top_drop), (438, 216 + top_drop * 0.6), (436, 228), (416, 229)
+        ], tension=0.35, closed=True), closed=True))
+        ir_g = QRadialGradient(428.5, 220.5, 10.5)
+        ir_g.setColorAt(0.00, QColor(42, 22, 12))
+        ir_g.setColorAt(0.38, QColor(168, 92, 28))
+        ir_g.setColorAt(0.76, QColor(246, 178, 62))
+        ir_g.setColorAt(1.00, QColor(96, 48, 18))
+        p.setBrush(ir_g)
+        p.drawEllipse(QPointF(428.5, 220.5 + top_drop * 0.2), 7.8, 8.8 * (1.0 - blink * 0.45))
+        p.setBrush(QColor(26, 14, 16))
+        p.drawEllipse(QPointF(429.2, 220.0 + top_drop * 0.2), 3.6, 4.2 * (1.0 - blink * 0.45))
+        if blink < 0.3:
+            p.setBrush(QColor(255, 254, 248))
+            p.drawEllipse(QPointF(432.2, 216.2), 3.1, 2.8)
+            p.setBrush(QColor(255, 224, 134, 235))
+            p.drawEllipse(QPointF(425.0, 225.2), 1.9, 1.5)
+        draw_tapered_ink(p, chain_from_polyline([(408, 210 + top_drop * 0.5), (424, 205 + top_drop * 0.7), (438, 209 + top_drop * 0.5)]), w_min=0.6, w_max=1.3, color=INK_SKIN)
+        draw_tapered_ink(p, chain_from_polyline([(404, 220 + top_drop * 0.4), (422, 210 + top_drop), (441, 215 + top_drop * 0.6)]), w_min=1.6, w_max=4.2, color=(38, 18, 20, 245))
+        draw_tapered_ink(p, chain_from_polyline([(408, 218 + top_drop * 0.4), (401, 213 + top_drop * 0.4)]), w_min=0.8, w_max=2.0, color=(38, 18, 20, 240))
+        draw_tapered_ink(p, chain_from_polyline([(415, 229), (435, 228)]), w_min=0.6, w_max=1.3, color=INK_SKIN)
+    draw_tapered_ink(p, chain_from_polyline([(404, 203), (424, 196), (441, 201)]), w_min=1.1, w_max=2.6, color=(78, 34, 26, 238))
 
-    draw_tapered_ink(p, chain_from_polyline([(375 + dx, 237 + breath), (384 + dx, 233 + breath), (392 + dx, 236 + breath)], tension=0.4),
-                     w_min=0.7, w_max=1.7, color=(92, 42, 24, 220), shadow_dir=SHADOW_DIR)
-    draw_tapered_ink(p, chain_from_polyline([(393 + dx, 247 + breath), (400 + dx, 256 + breath), (395 + dx, 260 + breath)], tension=0.38),
-                     w_min=0.65, w_max=1.3, color=INK_SKIN, shadow_dir=SHADOW_DIR)
-    draw_tapered_ink(p, chain_from_polyline([(386 + dx, 270 + breath), (391 + dx, 271 + breath), (396 + dx, 268 + breath)], tension=0.4),
-                     w_min=0.75, w_max=1.4, color=(174, 78, 72, 225), shadow_dir=SHADOW_DIR)
-
-    # 9. LAYERED FRONT WINDSWEPT HAIR LOCKS
-    hair_crown = [
-        (338 + dx, 246 + breath), (332 + dx, 220 + breath), (350 + dx, 204 + breath),
-        (378 + dx, 204 + breath), (397 + dx, 219 + breath), (391 + dx, 229 + breath),
-        (370 + dx, 225 + breath), (356 + dx, 240 + breath), (348 + dx, 272 + breath),
-        (324 + dx + w1 * 0.2, 314), (264 + dx + w2 * 0.6, 352 + w2 * 0.35),
-        (228 + dx + w3 * 0.85, 344 + w3 * 0.4), (278 + dx + w2 * 0.35, 294), (322 + dx, 260 + breath)
+    # 5. CROWN HAIR & FLOWING SHOULDER LOCKS
+    crown_hair = [
+        (364, 262), (338, 236), (334, 196), (354, 158), (394, 146),
+        (436, 158), (448, 186), (430, 192), (402, 182), (382, 202), (376, 234)
     ]
-    hc_grad = QLinearGradient(232 + dx, 204, 397 + dx, 348)
-    hc_grad.setColorAt(0.0, QColor(92, 40, 22))
-    hc_grad.setColorAt(0.55, QColor(152, 70, 34))
-    hc_grad.setColorAt(0.88, QColor(214, 118, 54))
-    hc_grad.setColorAt(1.0, QColor(255, 198, 110))
-    draw_smooth_poly(p, hair_crown, hc_grad, outline_color=INK_WARM, w_min=1.0, w_max=2.2)
+    ch_g = QLinearGradient(334, 146, 448, 262)
+    ch_g.setColorAt(0.00, QColor(68, 24, 24))
+    ch_g.setColorAt(0.52, QColor(128, 48, 34))
+    ch_g.setColorAt(0.86, QColor(188, 86, 46))
+    ch_g.setColorAt(1.00, QColor(255, 198, 108))
+    draw_disney_shape(p, crown_hair, ch_g,
+                      shadow_polys=[[(334, 196), (366, 178), (378, 244), (338, 236)]],
+                      shadow_color=QColor(46, 16, 24, 135),
+                      rim_pts=[(394, 148), (436, 160), (446, 186)],
+                      rim_color=(255, 218, 132, 235), ink_color=INK_HAIR, w_min=1.1, w_max=2.4, tension=0.36)
 
-    lock2 = [(350 + dx, 260 + breath), (332 + dx + w1 * 0.2, 312), (292 + dx + w2 * 0.45, 356 + w2 * 0.25),
-             (254 + dx + w3 * 0.75, 376 + w3 * 0.35), (276 + dx + w2 * 0.35, 336), (318 + dx, 292)]
-    draw_smooth_poly(p, lock2, hc_grad, outline_color=INK_SOFT, w_min=0.8, w_max=1.8)
-    p.end()
-    return img
+    for lock_pts in [
+        [(378, 196), (352, 238), (334, 304 + breeze * 0.3), (308 + breeze2 * 0.3, 368 + breeze * 0.5),
+         (288 + breeze2 * 0.5, 424 + breeze * 0.7), (326, 390 + breeze * 0.4), (354, 326), (374, 264)],
+        [(384, 204), (368, 250), (366, 304), (352 + breeze2 * 0.3, 356 + breeze * 0.4),
+         (366, 324), (382, 272), (390, 228)],
+    ]:
+        draw_disney_shape(p, lock_pts, ch_g,
+                          rim_pts=lock_pts[-3:], rim_color=(255, 214, 126, 205),
+                          ink_color=INK_HAIR, w_min=0.9, w_max=1.9, tension=0.38)
+    for hline in [
+        [(360, 174), (396, 164), (432, 174)],
+        [(348, 242), (332, 302), (308, 366 + breeze * 0.4)],
+        [(304, 268), (272, 336), (222, 398 + breeze * 0.6)],
+        [(432, 178), (446, 202), (444, 222)],
+    ]:
+        draw_tapered_ink(p, chain_from_polyline(hline, tension=0.38),
+                         w_min=0.8, w_max=2.6, color=(255, 218, 138, 195), shadow_dir=SHADOW_DIR)
 
-def build_hero_lantern_and_glow(t_sec, cam_x):
-    img = new_layer(W, H)
-    p = make_painter(img)
-    dx = -cam_x * 0.88
-    # Hero lantern floats gracefully upward & sways gently!
-    hx = 594 + dx + math.sin(t_sec * 1.15) * 14.0
-    hy = 298 - t_sec * 18.0 + math.cos(t_sec * 0.9) * 5.0
-    pulse = 0.92 + 0.08 * math.sin(t_sec * 6.5)
+    # 6. SEAMLESS OUTSTRETCHED ARM & GRACEFUL HAND LIFTING TOWARD HERO LANTERN
+    dy = arm_lift
+    arm_hand = [
+        (498, 336 + dy * 0.3), (574, 294 + dy * 0.8), (602, 276 + dy), (624, 258 + dy), (628, 263 + dy),
+        (610, 280 + dy), (632, 267 + dy), (634, 273 + dy), (612, 288 + dy),
+        (629, 279 + dy), (630, 285 + dy), (606, 298 + dy),
+        (586, 312 + dy * 0.8), (508, 358 + dy * 0.3)
+    ]
+    arm_g = QLinearGradient(498, 355, 632, 260)
+    arm_g.setColorAt(0.0, QColor(224, 182, 168))
+    arm_g.setColorAt(0.55, QColor(252, 220, 198))
+    arm_g.setColorAt(1.0, QColor(255, 236, 184))
+    draw_disney_shape(p, arm_hand, arm_g,
+                      shadow_polys=[[(504, 348 + dy * 0.3), (586, 312 + dy * 0.8), (612, 294 + dy), (566, 308 + dy * 0.7)]],
+                      shadow_color=QColor(166, 112, 114, 115),
+                      rim_pts=[(504, 334 + dy * 0.3), (574, 294 + dy * 0.8), (602, 276 + dy), (624, 258 + dy)],
+                      rim_color=(255, 238, 178, 240), ink_color=INK_SKIN, w_min=0.8, w_max=1.6, tension=0.22)
+    draw_disney_shape(p, [(582, 290 + dy * 0.9), (598, 268 + dy), (605, 272 + dy), (594, 290 + dy * 0.9)],
+                      QColor(255, 234, 198), ink_color=INK_SKIN, w_min=0.7, w_max=1.3, tension=0.28)
 
-    draw_lantern(p, hx, hy, scale=2.15, glow_alpha=int(210 * pulse))
-    draw_lantern(p, 825 - cam_x * 0.72 + math.sin(t_sec * 1.3 + 1.0) * 12, 232 - t_sec * 22.0, scale=1.45, glow_alpha=175)
-    draw_lantern(p, 472 - cam_x * 0.65 + math.sin(t_sec * 1.0 + 2.2) * 10, 205 - t_sec * 20.0, scale=1.12, glow_alpha=150)
+    sleeve = [(402, 342), (474, 342 + dy * 0.2), (522, 322 + dy * 0.35), (512, 366 + dy * 0.35), (452, 394 + dy * 0.15), (396, 382)]
+    draw_disney_shape(p, sleeve, bd_g,
+                      shadow_polys=[[(396, 368), (452, 394 + dy * 0.15), (512, 366 + dy * 0.35), (458, 368 + dy * 0.15)]],
+                      shadow_color=QColor(138, 98, 118, 125),
+                      rim_pts=[(402, 342), (474, 342 + dy * 0.2), (522, 322 + dy * 0.35)],
+                      rim_color=(255, 232, 168, 235), ink_color=INK_WARM, w_min=1.1, w_max=2.2, tension=0.32)
+    draw_tapered_ink(p, chain_from_polyline([(519, 324 + dy * 0.35), (515, 344 + dy * 0.35), (510, 364 + dy * 0.35)]),
+                     w_min=1.6, w_max=3.2, color=(248, 204, 108, 235))
 
-    wash = QRadialGradient(hx - 10, hy + 6, 265)
-    wash.setColorAt(0.0, QColor(255, 236, 160, int(92 * pulse)))
-    wash.setColorAt(0.45, QColor(255, 184, 92, int(44 * pulse)))
-    wash.setColorAt(1.0, QColor(255, 150, 64, 0))
+def draw_foreground_botanicals(p, t):
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(wash)
-    p.drawEllipse(QPointF(hx - 10, hy + 6), 265, 265)
+    rng = random.Random(303)
+    for i, gx in enumerate(list(range(10, 310, 14)) + list(range(980, 1275, 16))):
+        h = rng.uniform(35, 92)
+        lean = rng.uniform(-22, 28) + math.sin(t * 7.0 + i * 0.6) * 8.0
+        base_y = H + 5
+        pts = [(gx - 4, base_y), (gx + lean * 0.5, base_y - h * 0.55), (gx + lean, base_y - h),
+               (gx + lean * 0.5 + 4, base_y - h * 0.55), (gx + 4, base_y)]
+        p.setBrush(QColor(18, 14, 34, 235))
+        p.drawPath(poly_path(pts))
+        if rng.random() > 0.62:
+            p.setBrush(QColor(255, 214, 134, 205))
+            p.drawEllipse(QPointF(gx + lean, base_y - h), 3.6, 3.6)
+
+def render_frame(f, out_path, cloud_img):
+    t = f / float(TOTAL_FRAMES)
+    zoom = 1.00 + 0.045 * t
+    base = new_layer_image(W, H)
+    p = make_painter(base)
+    p.save()
+    p.translate(W * 0.5, H * 0.5)
+    p.scale(zoom, zoom)
+    p.translate(-W * 0.5, -H * 0.5)
+
+    draw_twilight_sky_and_clouds(p, t, cloud_img)
+    draw_valley_castle_river(p, t)
+    draw_lantern_river(p, t, foreground=False)
+    draw_disney_heroine_b5(p, f)
+    draw_lantern_river(p, t, foreground=True)
+    draw_foreground_botanicals(p, t)
+    p.restore()
+
+    vg = QRadialGradient(W * 0.52, H * 0.44, W * 0.68)
+    vg.setColorAt(0.00, QColor(0, 0, 0, 0))
+    vg.setColorAt(0.68, QColor(14, 10, 30, 24))
+    vg.setColorAt(1.00, QColor(8, 6, 22, 168))
+    p.fillRect(0, 0, W, H, vg)
     p.end()
-    return img
 
-def build_fg_bokeh(t_sec, cam_x):
-    img = new_layer(W, H)
-    p = make_painter(img)
-    p.setPen(Qt.PenStyle.NoPen)
-    dx = -cam_x * 1.35
+    hlx = 664.0 + t * 22.0 + math.sin(t * 6.0) * 6.0
+    hly = 250.0 - t * 42.0 + math.cos(t * 5.0) * 4.0
+    glow = new_layer_image(W, H)
+    pg = make_painter(glow)
+    pg.setPen(Qt.PenStyle.NoPen)
+    for gx, gy, gr, col in [
+        (hlx, hly, 265, QColor(255, 198, 100, 168)),
+        (820, 340, 345, QColor(255, 174, 94, 84)),
+        (430, 235, 165, QColor(255, 208, 126, 75)),
+    ]:
+        rg = QRadialGradient(gx, gy, gr)
+        rg.setColorAt(0.0, col)
+        rg.setColorAt(1.0, QColor(0, 0, 0, 0))
+        pg.setBrush(rg)
+        pg.drawEllipse(QPointF(gx, gy), gr, gr)
+    pg.end()
 
-    p.setBrush(QColor(18, 16, 32, 215))
-    p.drawPath(poly_path([(-40 + dx, 740), (26 + dx, 636), (80 + dx, 662), (145 + dx, 740)]))
-    p.drawPath(poly_path([(1115 + dx, 740), (1192 + dx, 626), (1258 + dx, 656), (1340 + dx, 740)]))
+    base_rgb = qimage_to_rgba(base)[:, :, :3].astype(np.float32) / 255.0
+    glow_arr = qimage_to_rgba(blur_qimage(glow, sigma=14.0))
+    comp = screen_composite(base_rgb, glow_arr, opacity=0.68)
+    comp = add_film_grain(comp, strength=0.015, seed=500 + f)
 
-    for idx, (bx, by, br, ba) in enumerate([
-        (112, 655, 34, 92), (1085, 640, 44, 108),
-        (1215, 515, 38, 98), (1180, 155, 28, 82),
-        (72, 210, 24, 68), (960, 685, 32, 92),
-    ]):
-        lx = bx + dx + math.sin(t_sec * 1.2 + idx) * 10.0
-        ly = by - t_sec * (24.0 + idx * 4.0)
-        bg = QRadialGradient(lx, ly, br)
-        bg.setColorAt(0.0, QColor(255, 232, 148, ba))
-        bg.setColorAt(0.65, QColor(255, 176, 78, int(ba * 0.65)))
-        bg.setColorAt(1.0, QColor(255, 150, 56, 0))
-        p.setBrush(bg)
-        p.drawEllipse(QPointF(lx, ly), br, br)
-    p.end()
-    return img
-
-def render_frame(frame_idx, out_path):
-    t_sec = frame_idx / 24.0
-    # Smooth Disney multiplane horizontal camera drift across 6 seconds
-    cam_x = -18.0 + 36.0 * (frame_idx / float(TOTAL_FRAMES))
-
-    sky = qimage_to_rgba_float(build_sky(t_sec, cam_x))
-    clouds = blur_rgba(qimage_to_rgba_float(build_clouds(t_sec, cam_x)), sigma=14.0)
-    env = qimage_to_rgba_float(build_mountains_river_cliff(t_sec, cam_x))
-    lan_mid = qimage_to_rgba_float(build_lanterns_mid(t_sec, cam_x))
-    hero = qimage_to_rgba_float(build_heroine(frame_idx, cam_x))
-    hero_glow = qimage_to_rgba_float(build_hero_lantern_and_glow(t_sec, cam_x))
-    bokeh = blur_rgba(qimage_to_rgba_float(build_fg_bokeh(t_sec, cam_x)), sigma=10.0)
-
-    rgb = composite_layers([
-        (sky, "normal", 1.0),
-        (clouds, "normal", 0.90),
-        (env, "normal", 1.0),
-        (lan_mid, "normal", 1.0),
-        (hero, "normal", 1.0),
-        (hero_glow, "screen", 0.96),
-        (bokeh, "normal", 0.90),
-    ], grain_strength=0.020, grain_seed=2000 + frame_idx)
-    save_rgb_png(rgb, out_path)
+    out_rgba = np.ones((H, W, 4), dtype=np.uint8) * 255
+    out_rgba[:, :, :3] = np.clip(comp * 255.0, 0, 255).astype(np.uint8)
+    rgba_to_qimage(out_rgba).save(out_path, "PNG")
 
 def main():
     ap = argparse.ArgumentParser()
@@ -565,12 +569,12 @@ def main():
     ap.add_argument("--out-dir", type=str, default="frames_b")
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
-    app = QGuiApplication([])
-    for f in range(args.shard, TOTAL_FRAMES, args.num_shards):
-        out_p = os.path.join(args.out_dir, f"frame_{f:04d}.png")
-        render_frame(f, out_p)
-        if f % 8 == args.shard:
-            print(f"[Track B Shard {args.shard}] Rendered frame {f:04d}/{TOTAL_FRAMES}", flush=True)
+    app = QGuiApplication(sys.argv)
+    cloud_img = build_blurred_clouds_once()
+    frames = [f for f in range(TOTAL_FRAMES) if f % args.num_shards == args.shard]
+    for f in frames:
+        render_frame(f, os.path.join(args.out_dir, f"frame_{f:04d}.png"), cloud_img)
+    print(f"Track B shard {args.shard}/{args.num_shards} complete ({len(frames)} frames)")
 
 if __name__ == "__main__":
     main()
